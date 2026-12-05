@@ -84,6 +84,9 @@ module CI
       when 'redis', 'rediss'
         require 'ci/queue/redis'
         Redis
+      when 'actions'
+        require 'ci/queue/actions'
+        Actions
       else
         raise ArgumentError, "Don't know how to handle #{uri.scheme} URLs"
       end
