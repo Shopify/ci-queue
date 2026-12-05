@@ -233,6 +233,64 @@ CI::Queue::Configuration.new(max_consecutive_requeues: 10)
 config.max_consecutive_requeues = 10
 ```
 
+### GitHub Actions Without a Redis Server
+
+On GitHub Actions, one job of the workflow can host Redis for the others, so that the queue needs no Redis server outside of the workflow run. That job runs Redis as a service container, opens a TCP tunnel to it, and publishes the tunnel's address in the name of a workflow artifact. Workers given the `actions://` queue URL find that artifact and connect through the tunnel.
+
+```yaml
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis
+        ports: ['6379:6379']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          bundler-cache: true
+      - id: host
+        run: bundle exec ci-queue-actions host redis://localhost:6379
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.host.outputs.name }}
+          path: ${{ steps.host.outputs.path }}
+      - run: bundle exec minitest-queue --queue redis://localhost:6379 --build ${{ github.run_id }}-${{ github.run_attempt }} --timeout 600 report
+      - if: always()
+        run: bundle exec ci-queue-actions wait
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          bundler-cache: true
+      - run: bundle exec minitest-queue --queue actions:// --build ${{ github.run_id }}-${{ github.run_attempt }} --worker ${{ matrix.worker }} run -Itest test/**/*_test.rb
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+```
+
+The `report` step keeps the hosting job running until every test has run, and the `wait` step after it until the other jobs of the run finish, for up to 10 minutes, because workers still write their results after their last test. Hosting takes a Ruby that can fork, so not TruffleRuby. Workers wait up to 10 minutes for the artifact, which they list with `GITHUB_TOKEN` and the `actions: read` permission.
+
+Anyone can connect to the tunnel, and anyone who can see the run can read its address, so a gate in front of Redis lets a connection through only when it answers a new challenge with an OIDC token that GitHub issued to a job in the same attempt of the same run, which takes the `id-token: write` permission. The gate does not encrypt the connection: whoever runs the tunnel server can read and change the queue's traffic. Any job of the run with that permission can reach the queue, so do not run untrusted code in the run. Pull requests from forks cannot request OIDC tokens, so their workers cannot connect.
+
+The tunnel is a free [Pinggy](https://pinggy.io) TCP tunnel over `ssh`, which lasts 60 minutes. Set `CI_QUEUE_TUNNEL` in the hosting step to use another one: a command that prints a `tcp://host:port` address, in which `%{port}` is replaced with the local port to expose. The hosting step logs to `$RUNNER_TEMP/ci-queue-actions.log`.
+
+Each attempt of a run has its own Redis server, so re-run all jobs rather than only the failed ones.
+
 ## Releasing a New Version
 
 After merging changes to `main`, follow these steps to release and propagate the update:
