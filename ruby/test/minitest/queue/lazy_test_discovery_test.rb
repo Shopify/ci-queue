@@ -55,5 +55,33 @@ module Minitest::Queue
     ensure
       Object.send(:remove_const, class_name) if Object.const_defined?(class_name)
     end
+
+    def test_load_error_does_not_list_classes_of_the_failed_file_under_the_next_file
+      loader = CI::Queue::FileLoader.new
+      resolver = CI::Queue::ClassResolver
+      discovery = LazyTestDiscovery.new(loader: loader, resolver: resolver)
+      broken_class = "DiscoveryPartial#{Process.pid}#{rand(1000)}"
+      next_class = "DiscoveryNext#{Process.pid}#{rand(1000)}"
+      discovered = {}
+
+      Dir.mktmpdir do |dir|
+        broken_file = File.join(dir, "broken_test.rb")
+        next_file = File.join(dir, "next_test.rb")
+        File.write(broken_file, "class #{broken_class} < Minitest::Test\n  def test_before_error\n    assert true\n  end\n  UNDEFINED_CONSTANT\nend\n")
+        File.write(next_file, "class #{next_class} < Minitest::Test\n  def test_next\n    assert true\n  end\nend\n")
+
+        discovery.each_test([broken_file, next_file]) do |test|
+          discovered[test.id] = test.file_path
+        end
+
+        load_error_id = "CIQueue::FileLoadError#load_file_#{Zlib.crc32(broken_file).to_s(16)}"
+        assert_equal [load_error_id, "#{next_class}#test_next"], discovered.keys
+        assert_equal next_file, discovered["#{next_class}#test_next"]
+      end
+    ensure
+      [broken_class, next_class].each do |name|
+        Object.send(:remove_const, name) if Object.const_defined?(name)
+      end
+    end
   end
 end
