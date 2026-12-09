@@ -83,6 +83,45 @@ class CI::Queue::RedisTest < Minitest::Test
     end
   end
 
+  def test_reserve_and_acknowledge_load_their_scripts_again_after_redis_forgets_them
+    test_order = poll(@queue) do |test|
+      @redis.script(:flush) if test == shuffled_test_list[1]
+    end
+
+    assert_equal shuffled_test_list, test_order
+    assert_predicate @queue, :exhausted?
+  end
+
+  def test_record_success_acknowledges_in_its_transaction_after_redis_forgets_the_script
+    acknowledged = []
+    @queue.poll do |test|
+      @redis.script(:flush)
+      acknowledged << @queue.build.record_success(test.queue_entry)
+    end
+
+    assert_equal [true] * shuffled_test_list.size, acknowledged
+    assert_predicate @queue, :exhausted?
+  end
+
+  def test_heartbeat_monitor_loads_its_script_again_after_redis_forgets_it
+    queue = worker(1, max_missed_heartbeat_seconds: 5, heartbeat_max_test_duration: 30, tests: [TEST_LIST.first], build_id: 'hb-noscript')
+    queue.boot_heartbeat_process!
+
+    queue.poll do |test|
+      entry = test.queue_entry
+      queue.with_heartbeat(entry, lease: queue.lease_for(entry)) do
+        sleep 1.5
+        @redis.script(:flush)
+        sleep 2.5
+        score = @redis.zscore(queue.send(:key, 'running'), entry)
+        assert score >= CI::Queue.time_now.to_f - 2, "The heartbeat should keep ticking after Redis forgets its scripts"
+      end
+      queue.acknowledge(entry)
+    end
+  ensure
+    queue&.stop_heartbeat!
+  end
+
   def test_retry_queue_with_all_tests_passing
     poll(@queue)
     retry_queue = @queue.retry_queue
