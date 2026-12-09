@@ -63,6 +63,11 @@ module CI
 
         def eval_script(script, *args)
           @redis.evalsha(load_script(script), *args)
+        rescue ::Redis::CommandError => error
+          raise unless error.message.start_with?('NOSCRIPT')
+
+          @scripts_cache.delete(script)
+          @redis.evalsha(load_script(script), *args)
         end
 
         def load_script(script)

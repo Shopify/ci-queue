@@ -251,12 +251,34 @@ module CI
         end
 
         def eval_script(script, keys:, argv:, pipeline: redis)
-          pipeline.evalsha(load_script(script), keys: keys, argv: argv)
+          # A NOSCRIPT inside a MULTI or a pipeline is only known after the other commands ran, so it cannot be
+          # retried there. EVAL sends the source and never answers NOSCRIPT.
+          return pipeline.eval(script_source(script), keys: keys, argv: argv) unless pipeline.equal?(redis)
+
+          with_script_reload(script) do |sha|
+            redis.evalsha(sha, keys: keys, argv: argv)
+          end
         end
 
         def load_script(script)
           @scripts_cache ||= {}
-          @scripts_cache[script] ||= redis.script(:load, read_script(script))
+          @scripts_cache[script] ||= redis.script(:load, script_source(script))
+        end
+
+        # Redis keeps loaded scripts in memory and does not replicate SCRIPT LOAD (Redis 7), so a restart or a
+        # failover to a replica forgets them, and EVALSHA then answers NOSCRIPT. Load the script again and retry once.
+        def with_script_reload(script)
+          yield load_script(script)
+        rescue ::Redis::CommandError => error
+          raise unless error.message.start_with?('NOSCRIPT')
+
+          @scripts_cache.delete(script)
+          yield load_script(script)
+        end
+
+        def script_source(script)
+          @scripts_source ||= {}
+          @scripts_source[script] ||= read_script(script)
         end
 
         def read_script(name)
