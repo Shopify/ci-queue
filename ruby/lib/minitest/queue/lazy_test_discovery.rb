@@ -40,6 +40,10 @@ module Minitest
           begin
             @loader.load_file(file_path)
           rescue CI::Queue::FileLoadError => error
+            # A file can define classes before it raises. Count them as seen, so the
+            # next file that loads does not list their tests as its own: a worker
+            # that loads that file cannot resolve them.
+            known_count = Minitest::Test.runnables.size
             method_name = "load_file_#{Zlib.crc32(file_path).to_s(16)}"
             class_name = "CIQueue::FileLoadError"
             test_id = "#{class_name}##{method_name}"
