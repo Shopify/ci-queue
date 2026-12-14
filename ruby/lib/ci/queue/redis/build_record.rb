@@ -57,6 +57,11 @@ module CI
         end
 
         def record_error(entry, payload, stat_delta: nil)
+          if @queue.is_a?(Retry)
+            @queue.acknowledge(entry)
+            return false
+          end
+
           # Run acknowledge first so we know whether we're the first to ack
           acknowledged = @queue.acknowledge(entry, error: payload)
 
@@ -72,20 +77,18 @@ module CI
         end
 
         def record_success(entry, skip_flaky_record: false)
-          acknowledged, error_reports_deleted_count, requeued_count, delta_json = redis.multi do |transaction|
+          if @queue.is_a?(Retry)
+            return record_retry_success(entry, skipped: skip_flaky_record)
+          end
+
+          acknowledged, requeued_count = redis.multi do |transaction|
             @queue.acknowledge(entry, pipeline: transaction)
-            transaction.hdel(key('error-reports'), entry)
             transaction.hget(key('requeues-count'), entry)
-            transaction.hget(key('error-report-deltas'), entry)
           end
-          # When we're replacing a failure, subtract the (single) acknowledging worker's stat contribution
-          if error_reports_deleted_count.to_i > 0 && delta_json
-            apply_error_report_delta_correction(delta_json)
-            redis.hdel(key('error-report-deltas'), entry)
-          end
-          record_flaky(entry) if !skip_flaky_record && (error_reports_deleted_count.to_i > 0 || requeued_count.to_i > 0)
-          # Count this run when we ack'd or when we replaced a failure (so stats delta is applied)
-          !!(acknowledged || error_reports_deleted_count.to_i > 0)
+          return false unless acknowledged == 1
+
+          record_flaky(entry) if !skip_flaky_record && requeued_count.to_i > 0
+          true
         end
 
         def record_requeue(entry)
@@ -196,6 +199,25 @@ module CI
         private
 
         attr_reader :config, :redis
+
+        def record_retry_success(entry, skipped:)
+          entry = @queue.reserved_retry_entry(entry)
+          return false unless entry
+
+          @queue.acknowledge(entry)
+          return false if skipped
+
+          removed, delta_json = redis.multi do |transaction|
+            transaction.hdel(key('error-reports'), entry)
+            transaction.hget(key('error-report-deltas'), entry)
+            transaction.hdel(key('error-report-deltas'), entry)
+          end
+          return false if removed.zero?
+
+          apply_error_report_delta_correction(delta_json) if delta_json
+          record_flaky(entry)
+          true
+        end
 
         def key(*args)
           ['build', config.build_id, *args].join(':')

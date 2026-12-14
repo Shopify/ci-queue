@@ -18,9 +18,7 @@ for _, test in ipairs(lost_tests) do
     redis.call('hset', leases_key, test, lease)
     return {test, tostring(lease)}
   else
-    -- Test is already processed but still in running (stale). This can happen when
-    -- a non-owner worker acknowledged the test (marking it processed) but could not
-    -- remove it from running due to the lease guard. Clean it up.
+    -- Clean up a running entry left by an older worker that allowed non-owner acknowledgements.
     redis.call('zrem', zset_key, test)
     redis.call('hdel', owners_key, test)
     redis.call('hdel', leases_key, test)
