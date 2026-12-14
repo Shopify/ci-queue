@@ -3,7 +3,6 @@ require 'test_helper'
 require 'tmpdir'
 require 'active_support'
 require 'active_support/testing/time_helpers'
-require 'concurrent/set'
 
 module Integration
   class MinitestRedisTest < Minitest::Test
@@ -1507,7 +1506,6 @@ module Integration
       expect = 'Ran 100 tests, 100 assertions, 100 failures, 0 errors, 0 skips, 0 requeues in X.XXs (aggregated)'
       assert_equal expect, normalize(out.strip.lines[1].strip)
 
-      # Simulate another worker successfuly retrying all errors (very hard to reproduce properly)
       queue_config = CI::Queue::Configuration.new(
         timeout: 1,
         build_id: '1',
@@ -1517,20 +1515,16 @@ module Integration
       error_reports = queue.build.error_reports
       assert_equal 100, error_reports.size
 
-      queue.build.failed_test_entries.each_with_index do |entry, index|
-        test_id = CI::Queue::QueueEntry.test_id(entry)
-        queue.instance_variable_set(:@reserved_tests, Concurrent::Set.new([test_id]))
-        reserved_entries = queue.instance_variable_get(:@reserved_entries) || Concurrent::Map.new
-        reserved_entries[test_id] = entry
-        queue.instance_variable_set(:@reserved_entries, reserved_entries)
-        queue.build.record_success(entry)
-        queue.build.record_stats({
-          'assertions' => index + 1,
+      retry_queue = queue.retry_queue
+      retry_queue.poll do |entry|
+        assert retry_queue.build.record_success(entry)
+        retry_queue.build.record_stats({
+          'assertions' => retry_queue.progress,
           'errors' => 0,
           'failures' => 0,
           'skips' => 0,
           'requeues' => 0,
-          'total_time' => index + 1,
+          'total_time' => retry_queue.progress,
         })
       end
 
