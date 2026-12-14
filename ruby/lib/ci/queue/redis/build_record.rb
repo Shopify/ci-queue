@@ -3,6 +3,35 @@ module CI
   module Queue
     module Redis
       class BuildRecord
+        RECORD_RETRY_SUCCESS = <<~LUA.freeze
+          local entry, ttl, stats_prefix = ARGV[1], ARGV[2], ARGV[3]
+          if redis.call('hexists', KEYS[1], entry) == 0 then
+            return 0
+          end
+
+          local encoded = redis.call('hget', KEYS[2], entry)
+          if encoded then
+            local delta = cjson.decode(encoded)
+            local worker_id = delta.worker_id
+            delta.worker_id = nil
+            if worker_id and worker_id ~= '' then
+              for stat_name, value in pairs(delta) do
+                local amount = tonumber(value)
+                local stat_key = stats_prefix .. stat_name
+                if amount and redis.call('hexists', stat_key, worker_id) == 1 then
+                  redis.call('hincrbyfloat', stat_key, worker_id, -amount)
+                  redis.call('expire', stat_key, ttl)
+                end
+              end
+            end
+          end
+
+          redis.call('sadd', KEYS[3], entry)
+          redis.call('expire', KEYS[3], ttl)
+          redis.call('hdel', KEYS[2], entry)
+          return redis.call('hdel', KEYS[1], entry)
+        LUA
+
         def initialize(queue, redis, config)
           @queue = queue
           @redis = redis
@@ -57,6 +86,11 @@ module CI
         end
 
         def record_error(entry, payload, stat_delta: nil)
+          if @queue.is_a?(Retry)
+            @queue.acknowledge(entry)
+            return false
+          end
+
           # Run acknowledge first so we know whether we're the first to ack
           acknowledged = @queue.acknowledge(entry, error: payload)
 
@@ -72,20 +106,18 @@ module CI
         end
 
         def record_success(entry, skip_flaky_record: false)
-          acknowledged, error_reports_deleted_count, requeued_count, delta_json = redis.multi do |transaction|
+          if @queue.is_a?(Retry)
+            return record_retry_success(entry, skipped: skip_flaky_record)
+          end
+
+          acknowledged, requeued_count = redis.multi do |transaction|
             @queue.acknowledge(entry, pipeline: transaction)
-            transaction.hdel(key('error-reports'), entry)
             transaction.hget(key('requeues-count'), entry)
-            transaction.hget(key('error-report-deltas'), entry)
           end
-          # When we're replacing a failure, subtract the (single) acknowledging worker's stat contribution
-          if error_reports_deleted_count.to_i > 0 && delta_json
-            apply_error_report_delta_correction(delta_json)
-            redis.hdel(key('error-report-deltas'), entry)
-          end
-          record_flaky(entry) if !skip_flaky_record && (error_reports_deleted_count.to_i > 0 || requeued_count.to_i > 0)
-          # Count this run when we ack'd or when we replaced a failure (so stats delta is applied)
-          !!(acknowledged || error_reports_deleted_count.to_i > 0)
+          return false unless acknowledged == 1
+
+          record_flaky(entry) if !skip_flaky_record && requeued_count.to_i > 0
+          true
         end
 
         def record_requeue(entry)
@@ -182,7 +214,7 @@ module CI
             end
           end
           # Purge any error-report-deltas that reference this worker so that
-          # apply_error_report_delta_correction cannot double-subtract from
+          # a passing retry cannot double-subtract from
           # the now-zeroed counters on a subsequent successful retry.
           deltas = redis.hgetall(key('error-report-deltas'))
           to_delete = deltas.filter_map do |entry, delta_json|
@@ -197,6 +229,20 @@ module CI
 
         attr_reader :config, :redis
 
+        def record_retry_success(entry, skipped:)
+          entry = @queue.reserved_retry_entry(entry)
+          return false unless entry
+
+          @queue.acknowledge(entry)
+          return false if skipped
+
+          redis.eval(
+            RECORD_RETRY_SUCCESS,
+            keys: [key('error-reports'), key('error-report-deltas'), key('flaky-reports')],
+            argv: [entry, config.redis_ttl, "#{key}:"],
+          ) == 1
+        end
+
         def key(*args)
           ['build', config.build_id, *args].join(':')
         end
@@ -208,20 +254,6 @@ module CI
           redis.expire(key('error-report-deltas'), config.redis_ttl)
         end
 
-        def apply_error_report_delta_correction(delta_json)
-          delta = JSON.parse(delta_json)
-          worker_id = delta.delete('worker_id')&.to_s
-          return if worker_id.nil? || worker_id.empty? || delta.empty?
-
-          redis.pipelined do |pipeline|
-            delta.each do |stat_name, value|
-              next unless value.is_a?(Numeric) || value.to_s.match?(/\A-?\d+\.?\d*\z/)
-
-              pipeline.hincrbyfloat(key(stat_name), worker_id, -value.to_f)
-              pipeline.expire(key(stat_name), config.redis_ttl)
-            end
-          end
-        end
       end
     end
   end

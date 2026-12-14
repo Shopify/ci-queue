@@ -39,9 +39,10 @@ module Minitest::Queue
       second_reporter.record(result('g', requeued: true))
       reserve(second_queue, "h")
       second_reporter.record(result('h', skipped: true, requeued: true))
-      # W2 passes "b" (W1 had errored): stat correction subtracts W1's error. W2 records h as requeue (not success), so h stays in error_reports.
-      reserve(second_queue, "b")
-      second_reporter.record(result('b'))
+      retry_queue = CI::Queue::Redis::Retry.new([Minitest::Queue.fake_entry("b").queue_entry], second_queue.config, redis: @redis)
+      retry_reporter = BuildStatusRecorder.new(build: retry_queue.build)
+      retry_reporter.start
+      retry_queue.poll { retry_reporter.record(result('b')) }
 
       # 9 runs × 1 assertion each (helper sets runnable.assertions += 1); real assertion count from delta_for
       assert_equal 9, summary.assertions
@@ -56,35 +57,61 @@ module Minitest::Queue
       assert_equal 1, summary.flaky_reports.size
     end
 
-    def test_retrying_test
-      yielded = false
-
-      test = nil
-
-      @queue.poll do |_test|
-        test = _test
-        assert_equal "a", test.method_name
-        @reporter.record(result(test.method_name, failure: "Something went wrong"))
-
-        assert_equal 1, summary.error_reports.size
-
-        yielded = true
-        break
-      end
-
-      assert yielded, "@queue.poll didn't yield"
-
+    def test_rejected_worker_success_keeps_recorded_failure
+      reserve(@queue, "a")
+      @reporter.record(result("a", failure: "Something went wrong"))
       second_queue = worker(2)
       second_reporter = BuildStatusRecorder.new(build: second_queue.build)
       second_reporter.start
-
-      # pretend we reserved the same test again
       reserve(second_queue, "a")
       second_reporter.record(result("a"))
-      assert_equal 0, summary.error_reports.size
-      assert_equal 1, @queue.test_failed
-      # Second worker's record_success returned false (duplicate ack), so local counters were not incremented
-      assert_equal 0, second_reporter.skips
+
+      assert_equal 1, summary.error_reports.size
+      assert_equal 1, summary.failures
+      assert_empty summary.flaky_reports
+      refute_predicate @queue.retry_queue, :exhausted?
+    end
+
+    def test_retry_keeps_failure_until_the_selected_test_passes
+      entry = Minitest::Queue.fake_entry("a").queue_entry
+      reserve(@queue, "a")
+      @reporter.record(result("a", failure: "Something went wrong"))
+
+      retry_queue = @queue.retry_queue
+      refute retry_queue.build.record_success(entry)
+      retry_queue.poll { refute retry_queue.build.record_success(entry, skip_flaky_record: true) }
+      assert_equal 1, summary.error_reports.size
+
+      retry_queue = @queue.retry_queue
+      retry_queue.poll { refute retry_queue.build.record_error(entry, "Still failing") }
+      assert_equal 1, summary.error_reports.size
+
+      retry_queue = @queue.retry_queue
+      retry_queue.poll { assert retry_queue.build.record_success(entry) }
+      @summary = nil
+      assert_empty summary.error_reports
+      assert_equal 0, summary.failures
+      assert_equal 1, summary.flaky_reports.size
+    end
+
+    def test_retry_clears_only_the_matching_failure_and_accounting
+      selected = Minitest::Queue.fake_entry("a")
+      unrelated = Minitest::Queue.fake_entry("b")
+      reserve(@queue, "a")
+      @reporter.record(result("a", failure: "Selected failure"))
+      reserve(@queue, "b")
+      @reporter.record(result("b", failure: "Unrelated failure"))
+
+      retry_queue = CI::Queue::Redis::Retry.new([selected.queue_entry], @queue.config, redis: @redis)
+      retry_queue.poll do
+        refute retry_queue.build.record_success(unrelated.queue_entry)
+        assert retry_queue.build.record_success(selected.queue_entry)
+        refute retry_queue.build.record_success(selected.queue_entry)
+      end
+
+      assert_equal [unrelated.id], @queue.build.failed_tests
+      assert_equal 1, summary.failures
+      assert_equal [selected.id], summary.flaky_reports
     end
 
     def test_retrying_test_reverse
@@ -176,10 +203,9 @@ module Minitest::Queue
 
     def reserve(queue, method_name)
       entry = Minitest::Queue.fake_entry(method_name)
-      queue.instance_variable_set(:@reserved_tests, Concurrent::Set.new([entry.id]))
-      reserved_entries = queue.instance_variable_get(:@reserved_entries) || Concurrent::Map.new
-      reserved_entries[entry.id] = entry.queue_entry
-      queue.instance_variable_set(:@reserved_entries, reserved_entries)
+      lease = @redis.incr('build:42:lease-counter').to_s
+      @redis.hset('build:42:leases', entry.queue_entry, lease)
+      queue.send(:reserve_entry, entry.queue_entry, lease)
     end
 
     def worker(id)
