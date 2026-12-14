@@ -3,6 +3,35 @@ module CI
   module Queue
     module Redis
       class BuildRecord
+        RECORD_RETRY_SUCCESS = <<~LUA.freeze
+          local entry, ttl, stats_prefix = ARGV[1], ARGV[2], ARGV[3]
+          if redis.call('hexists', KEYS[1], entry) == 0 then
+            return 0
+          end
+
+          local encoded = redis.call('hget', KEYS[2], entry)
+          if encoded then
+            local delta = cjson.decode(encoded)
+            local worker_id = delta.worker_id
+            delta.worker_id = nil
+            if worker_id and worker_id ~= '' then
+              for stat_name, value in pairs(delta) do
+                local amount = tonumber(value)
+                local stat_key = stats_prefix .. stat_name
+                if amount and redis.call('hexists', stat_key, worker_id) == 1 then
+                  redis.call('hincrbyfloat', stat_key, worker_id, -amount)
+                  redis.call('expire', stat_key, ttl)
+                end
+              end
+            end
+          end
+
+          redis.call('sadd', KEYS[3], entry)
+          redis.call('expire', KEYS[3], ttl)
+          redis.call('hdel', KEYS[2], entry)
+          return redis.call('hdel', KEYS[1], entry)
+        LUA
+
         def initialize(queue, redis, config)
           @queue = queue
           @redis = redis
@@ -185,7 +214,7 @@ module CI
             end
           end
           # Purge any error-report-deltas that reference this worker so that
-          # apply_error_report_delta_correction cannot double-subtract from
+          # a passing retry cannot double-subtract from
           # the now-zeroed counters on a subsequent successful retry.
           deltas = redis.hgetall(key('error-report-deltas'))
           to_delete = deltas.filter_map do |entry, delta_json|
@@ -207,16 +236,11 @@ module CI
           @queue.acknowledge(entry)
           return false if skipped
 
-          removed, delta_json = redis.multi do |transaction|
-            transaction.hdel(key('error-reports'), entry)
-            transaction.hget(key('error-report-deltas'), entry)
-            transaction.hdel(key('error-report-deltas'), entry)
-          end
-          return false if removed.zero?
-
-          apply_error_report_delta_correction(delta_json) if delta_json
-          record_flaky(entry)
-          true
+          redis.eval(
+            RECORD_RETRY_SUCCESS,
+            keys: [key('error-reports'), key('error-report-deltas'), key('flaky-reports')],
+            argv: [entry, config.redis_ttl, "#{key}:"],
+          ) == 1
         end
 
         def key(*args)
@@ -230,20 +254,6 @@ module CI
           redis.expire(key('error-report-deltas'), config.redis_ttl)
         end
 
-        def apply_error_report_delta_correction(delta_json)
-          delta = JSON.parse(delta_json)
-          worker_id = delta.delete('worker_id')&.to_s
-          return if worker_id.nil? || worker_id.empty? || delta.empty?
-
-          redis.pipelined do |pipeline|
-            delta.each do |stat_name, value|
-              next unless value.is_a?(Numeric) || value.to_s.match?(/\A-?\d+\.?\d*\z/)
-
-              pipeline.hincrbyfloat(key(stat_name), worker_id, -value.to_f)
-              pipeline.expire(key(stat_name), config.redis_ttl)
-            end
-          end
-        end
       end
     end
   end

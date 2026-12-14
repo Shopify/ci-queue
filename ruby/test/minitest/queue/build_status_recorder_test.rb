@@ -94,6 +94,26 @@ module Minitest::Queue
       assert_equal 1, summary.flaky_reports.size
     end
 
+    def test_retry_clears_only_the_matching_failure_and_accounting
+      selected = Minitest::Queue.fake_entry("a")
+      unrelated = Minitest::Queue.fake_entry("b")
+      reserve(@queue, "a")
+      @reporter.record(result("a", failure: "Selected failure"))
+      reserve(@queue, "b")
+      @reporter.record(result("b", failure: "Unrelated failure"))
+
+      retry_queue = CI::Queue::Redis::Retry.new([selected.queue_entry], @queue.config, redis: @redis)
+      retry_queue.poll do
+        refute retry_queue.build.record_success(unrelated.queue_entry)
+        assert retry_queue.build.record_success(selected.queue_entry)
+        refute retry_queue.build.record_success(selected.queue_entry)
+      end
+
+      assert_equal [unrelated.id], @queue.build.failed_tests
+      assert_equal 1, summary.failures
+      assert_equal [selected.id], summary.flaky_reports
+    end
+
     def test_retrying_test_reverse
       yielded = false
 

@@ -991,10 +991,13 @@ class CI::Queue::RedisTest < Minitest::Test
         condition.signal
         condition.wait_until { stolen }
       end
+      # Worker B has stolen the test via reserve_lost. Worker A acknowledges.
+      # The result (sadd) succeeds, but the running entry must NOT be removed
+      # because Worker B still owns it.
       worker_a_ack_result = queue_a.acknowledge(test.queue_entry)
+      # Entry should still be in running (Worker B owns it, zrem was skipped)
       assert_operator @redis.zcard('build:42:running'), :>, 0,
         "Running entry must not be removed by non-owner acknowledge"
-      refute @redis.sismember('build:42:processed', test.queue_entry)
       monitor.synchronize do
         a_acked = true
         condition.signal
@@ -1003,7 +1006,7 @@ class CI::Queue::RedisTest < Minitest::Test
 
     thread.join(5)
 
-    assert_equal false, worker_a_ack_result, "Only the current lease holder may acknowledge"
+    assert_equal true, worker_a_ack_result, "First finisher's acknowledge should succeed (sadd)"
     assert_predicate queue_a, :exhausted?
   end
 

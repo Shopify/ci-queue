@@ -10,13 +10,16 @@ local error = ARGV[2]
 local ttl = ARGV[3]
 local lease_id = ARGV[4]
 
-if redis.call('hget', leases_key, entry) ~= lease_id then
-  return 0
+-- Only the current lease holder can remove the entry from the running set.
+-- If the lease was transferred (e.g. via reserve_lost), the stale worker
+-- must not remove the running entry — that would let the supervisor think
+-- the queue is exhausted while the new lease holder is still processing.
+if tostring(redis.call('hget', leases_key, entry)) == lease_id then
+  redis.call('zrem', zset_key, entry)
+  redis.call('hdel', owners_key, entry)
+  redis.call('hdel', leases_key, entry)
 end
 
-redis.call('zrem', zset_key, entry)
-redis.call('hdel', owners_key, entry)
-redis.call('hdel', leases_key, entry)
 redis.call('hdel', requeued_by_key, entry)
 local acknowledged = redis.call('sadd', processed_key, entry) == 1
 
